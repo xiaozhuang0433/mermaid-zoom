@@ -73,6 +73,40 @@
 	margin-left: auto;
 }
 
+/* Pele diagrams (Obsidian 1.15+) keep their size in the svg's inline styles
+   and restore them whenever the block is resized, so a zoomed one is sized
+   from the block instead. These must win over Pele's inline width, height,
+   max-width and the margin it reserves for its own zoom buttons. */
+.mermaid-zoom-engine-pele.mermaid-zoom-scaled > svg {
+	width: var(--mz-svg-width) !important;
+	height: var(--mz-svg-height) !important;
+	max-width: none !important;
+}
+
+.mermaid-zoom-engine-pele.mermaid-zoom-scaled.mermaid-zoom-align-left > svg {
+	margin-left: 0 !important;
+	margin-right: auto !important;
+}
+
+.mermaid-zoom-engine-pele.mermaid-zoom-scaled.mermaid-zoom-align-center > svg {
+	margin-inline: auto !important;
+}
+
+.mermaid-zoom-engine-pele.mermaid-zoom-scaled.mermaid-zoom-align-right > svg {
+	margin-left: auto !important;
+	margin-right: 0 !important;
+}
+
+/* Pele (Obsidian 1.15+) puts its own zoom bar in the top-right corner, and on
+   a short diagram it reaches down into this corner as well. Keep the cluster
+   out of that bar's column on any diagram Pele made one for (its bar is 30px
+   wide). Keyed on the bar existing, not on it showing: Pele hides the bar
+   while a diagram is enlarged, and keying on that would make the cluster jump
+   sideways in the middle of a zoom. Needs :has(); older apps keep the overlap. */
+.mermaid-zoom-engine-pele:has(.pele-zoom) .mermaid-zoom-inline-controls {
+	right: calc(var(--pele-zoom-right, 8px) + 30px + 4px);
+}
+
 /* Unlocked affordances: hint which gestures are live while unlocked. */
 .mermaid-zoom-unlocked > svg {
 	cursor: zoom-in;
@@ -119,10 +153,12 @@
 }
 
 /* Mermaid ships with a light "default" theme (dark text, light node fills).
-   Native blocks get Obsidian's own dark-mode invert; the cloned svg inside
-   the modal does not, so re-apply the standard invert here. invert flips
-   light<->dark, hue-rotate(180deg) keeps colors natural. */
-.theme-dark .mermaid-zoom-modal-wrapper svg {
+   Native blocks get Obsidian's own dark-mode invert (1.14 and earlier); the
+   cloned svg inside the modal does not, so re-apply the standard invert here.
+   invert flips light<->dark, hue-rotate(180deg) keeps colors natural.
+   Pele diagrams (1.15+) already follow the theme: inverting them again would
+   put dark lines on the dark modal background. */
+.theme-dark .mermaid-zoom-modal-wrapper:not(.mermaid-zoom-engine-pele) svg {
 	filter: invert(1) hue-rotate(180deg);
 }
 

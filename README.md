@@ -17,6 +17,13 @@ An Obsidian plugin that adds zoom and pan functionality to Mermaid diagrams.
 - **Fullscreen Mode** - Open diagrams in a modal for better viewing
 - **Resizable Containers** - Drag the edges or corners of any diagram to resize its container
 
+## Compatibility
+
+Works with both renderers Obsidian has shipped for `mermaid` code blocks:
+
+- **Obsidian 1.15 and later (Pele)** — diagrams follow Obsidian's own responsive sizing: one wider than the note is shown fitted to the column, and zoom steps start from that size. The zoom buttons Pele puts in the top-right corner stay available. While this plugin's gestures are unlocked on a diagram they take over, so a pinch or Ctrl/⌘ + wheel zooms only once.
+- **Obsidian 1.14 and earlier (Mermaid), and the Mehrmaid plugin** — unchanged behaviour.
+
 ## Installation
 
 ### Obsidian Plugin Market (Coming Soon)

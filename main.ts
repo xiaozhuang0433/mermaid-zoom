@@ -1,7 +1,7 @@
 import { Platform, Plugin, setIcon } from 'obsidian';
 import { MermaidZoomSettings, DEFAULT_SETTINGS, MermaidZoomSettingTab } from './settings';
 import { ZoomState, updateTransform, zoom, addWheelZoom, addDragPan, addTouchGestures } from './gestures';
-import { syncInlineZoom, teardownInlineZoom } from './inlineZoom';
+import { syncInlineZoom, teardownInlineZoom, PELE_ENGINE_CLASS } from './inlineZoom';
 import { t } from './i18n';
 import { exportDiagramPng } from './export';
 
@@ -51,10 +51,14 @@ export default class MermaidZoomPlugin extends Plugin {
 	}
 
 	private setupMutationObserver() {
+		// A re-rendered diagram arrives as its svg, which is an Element but not
+		// an HTMLElement (Pele replaces the svg on every re-layout, taking our
+		// buttons with it) — so any Element qualifies, and
+		// decorateMermaidBlocksIn finds the diagram div through closest().
 		this.mutationObserver = new MutationObserver((mutations) => {
 			for (const mutation of Array.from(mutations)) {
 				for (const node of Array.from(mutation.addedNodes)) {
-					if (node.instanceOf(HTMLElement)) {
+					if (node.instanceOf(Element)) {
 						this.decorateMermaidBlocksIn(node);
 					}
 				}
@@ -69,6 +73,8 @@ export default class MermaidZoomPlugin extends Plugin {
 	}
 
 	// Obsidian structure: <div class="mermaid"><svg id="mermaid-xxx">...</svg></div>.
+	// Obsidian 1.15+ (Pele): <div class="mermaid"><svg class="pele ...">...</svg></div>,
+	// plus Pele's own zoom buttons inside the div when the diagram was shrunk.
 	// Mehrmaid structure: <div class="block-language-mehrmaid mermaid"><svg>...</svg></div>.
 	// A bare diagram div may be added before its svg renders, and a rendered
 	// svg may be injected into an existing div — catch both shapes. A
@@ -78,11 +84,13 @@ export default class MermaidZoomPlugin extends Plugin {
 	// to the replacement svg promptly, not on the next workspace sweep).
 	private static readonly DIAGRAM_SELECTOR = '.mermaid, .block-language-mehrmaid';
 
-	private decorateMermaidBlocksIn(root: HTMLElement) {
+	/** `root` is any element added to the document: a diagram div, something
+	 *  containing one, or a re-rendered svg inside one. */
+	private decorateMermaidBlocksIn(root: Element) {
 		const selector = MermaidZoomPlugin.DIAGRAM_SELECTOR;
 		const blocks = Array.from(root.querySelectorAll<HTMLElement>(selector));
 		if (root.matches && root.matches(selector)) {
-			blocks.push(root);
+			blocks.push(root as HTMLElement);
 		} else {
 			for (const svg of Array.from(root.querySelectorAll('.mermaid svg, .block-language-mehrmaid svg'))) {
 				const host = svg.closest(selector);
@@ -188,6 +196,20 @@ export default class MermaidZoomPlugin extends Plugin {
 
 		// Clone the SVG
 		const svgClone = sourceSvg.cloneNode(true) as SVGSVGElement;
+
+		// A Pele diagram (Obsidian 1.15+) already follows the theme: mark the
+		// wrapper so styles.css leaves out the Mermaid-only dark-mode invert.
+		// Pele's built-in zoom narrows the viewBox to the zoomed-in frame while
+		// its width/height attributes keep the natural size, so the fullscreen
+		// view is given the whole diagram back. The margin Pele reserves for
+		// its own zoom buttons has no place here either.
+		const peleWidth = parseFloat(sourceSvg.getAttribute('width') || '');
+		const peleHeight = parseFloat(sourceSvg.getAttribute('height') || '');
+		if (sourceSvg.hasClass('pele') && peleWidth > 0 && peleHeight > 0) {
+			modalContentWrapper.addClass(PELE_ENGINE_CLASS);
+			svgClone.setAttribute('viewBox', `0 0 ${peleWidth} ${peleHeight}`);
+			svgClone.style.removeProperty('margin-right');
+		}
 
 		// Normalize any inline zoom off the clone: an inline-zoomed source
 		// carries our width/height styles, which would fight the modal's

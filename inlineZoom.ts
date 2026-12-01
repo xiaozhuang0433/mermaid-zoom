@@ -6,16 +6,28 @@ import { wheelZoomFactor } from './gestures';
 // Inline zoom for native mermaid blocks — the container-free successor to
 // the pre-#12 machinery. The plugin never wraps or re-parents the svg;
 // zooming sizes the NATIVE svg directly (width/height derived from its
-// viewBox on every event, so nothing is measured once and remembered), and
+// natural size on every event, so nothing is measured once and remembered), and
 // the block itself becomes a horizontal scroller past the column width.
+//
+// Two renderers draw these blocks, and each keeps its own logic here:
+// - Mermaid (Obsidian 1.14 and earlier, and the Mehrmaid plugin) leaves its
+//   svg's inline styles alone, so zoom writes inline styles.
+// - Pele (Obsidian 1.15+) owns them: its mount() restores the svg's inline
+//   size styles whenever the block is resized — which is exactly what a zoom
+//   does — and fits a wide diagram into the column, so a resting diagram is
+//   already shown below its natural size. Zoom on a Pele block therefore
+//   sizes the svg through a stylesheet rule that Pele's inline writes cannot
+//   override, and steps are anchored to the size the diagram is shown at.
 //
 // Two historical bugs shape the constraints here:
 // - Height bug (PR #12): never bake a one-time measurement. All sizes come
-//   from viewBox re-reads; block height is always real layout.
+//   from natural-size re-reads; block height is always real layout.
 // - Scroll hijack (PR #8): while LOCKED (the default) a block carries
 //   literally zero gesture listeners — page scroll and touch pass through
 //   untouched. Listeners attach only while unlocked, and no handler calls
 //   preventDefault for a gesture it does not consume.
+
+type DiagramEngine = 'mermaid' | 'pele';
 
 export const INLINE_MIN_SCALE = 0.5;
 export const INLINE_MAX_SCALE = 3;
@@ -28,12 +40,34 @@ export const INLINE_ZOOM_CLASSES = [
 	'mermaid-zoom-inline-controls-off',
 ] as const;
 
+/** Marks a block whose diagram was drawn by Pele (see `diagramEngine`), and
+ *  the fullscreen clone of one, where styles.css uses it to skip the
+ *  Mermaid-only dark-mode inversion. */
+export const PELE_ENGINE_CLASS = 'mermaid-zoom-engine-pele';
+
 // Route string literals through consts: the no-static-styles-assignment
 // lint rule flags literal right-hand sides on style assignments.
 const MAX_WIDTH_NONE = 'none';
 const CLUSTER_SELECTOR = ':scope > .mermaid-zoom-inline-controls';
 const LEGACY_FULLSCREEN_SELECTOR = ':scope > .mermaid-zoom-fullscreen-btn';
 const CLUSTER_CLASS = 'mermaid-zoom-inline-controls';
+// Stylesheet-driven size of a zoomed Pele svg (see styles.css). Set on the
+// block rather than the svg, whose inline styles Pele rewrites.
+const PELE_SVG_WIDTH_VAR = '--mz-svg-width';
+const PELE_SVG_HEIGHT_VAR = '--mz-svg-height';
+/** How far from its resting scale a Pele diagram may be zoomed and still
+ *  count as resting again, so button steps that started from rest end on it
+ *  exactly despite rounding. */
+const PELE_REST_TOLERANCE = 1.02;
+
+/** Which renderer drew the block's diagram. Pele gives the root <svg> of
+ *  every diagram the `pele` class; a Mermaid svg never carries it. Detected
+ *  per diagram rather than per app version, so the Mehrmaid plugin (real
+ *  Mermaid on any Obsidian) keeps the Mermaid logic. */
+function diagramEngine(block: HTMLElement): DiagramEngine {
+	const svg = block.querySelector('svg');
+	return svg && svg.hasClass('pele') ? 'pele' : 'mermaid';
+}
 
 /** Mermaid's own inline width/height/max-width, captured before our first
  *  zoom write so reset can put them back. Keyed by the svg node — a
@@ -46,6 +80,11 @@ interface PristineStyles {
 
 const pristineSvgStyles = new WeakMap<SVGSVGElement, PristineStyles>();
 const gestureTeardowns = new WeakMap<HTMLElement, () => void>();
+/** Resting scale of a zoomed Pele diagram, with the svg it was measured on.
+ *  Pele may show a resting diagram narrower than the block (it keeps room for
+ *  its own zoom buttons), and that is only measurable while nothing forces the
+ *  svg's size — so it is remembered for the zoom's way back down. */
+const peleRestAnchors = new WeakMap<HTMLElement, { svg: SVGSVGElement; scale: number }>();
 
 export interface InlineZoomOpts {
 	/** Open the fullscreen modal; main resolves the svg at click time. */
@@ -56,20 +95,23 @@ export interface InlineZoomOpts {
 	showZoomButtons: boolean;
 }
 
-/** Natural size from the live svg — re-read on every call, never cached.
+/** Natural size of the live svg — re-read on every call, never cached.
  *  viewBox first (Obsidian's mermaid always emits it), then width/height
- *  attributes. Null means "cannot zoom" and every caller no-ops. */
+ *  attributes. Null means "cannot zoom" and every caller no-ops. Pele is the
+ *  other way round: its own zoom narrows the viewBox to the zoomed-in frame,
+ *  while the attributes keep the natural size. */
 function svgNaturalSize(svg: SVGSVGElement): { width: number; height: number } | null {
 	const vb = svg.viewBox?.baseVal;
-	if (vb && vb.width > 0 && vb.height > 0) {
-		return { width: vb.width, height: vb.height };
-	}
+	const fromViewBox = vb && vb.width > 0 && vb.height > 0
+		? { width: vb.width, height: vb.height }
+		: null;
 	const attrWidth = parseFloat(svg.getAttribute('width') || '');
 	const attrHeight = parseFloat(svg.getAttribute('height') || '');
-	if (attrWidth > 0 && attrHeight > 0) {
-		return { width: attrWidth, height: attrHeight };
-	}
-	return null;
+	const fromAttributes = attrWidth > 0 && attrHeight > 0
+		? { width: attrWidth, height: attrHeight }
+		: null;
+	if (svg.hasClass('pele')) return fromAttributes ?? fromViewBox;
+	return fromViewBox ?? fromAttributes;
 }
 
 function snapshotPristine(svg: SVGSVGElement): void {
@@ -93,9 +135,33 @@ function restorePristine(svg: SVGSVGElement): void {
 	pristineSvgStyles.delete(svg);
 }
 
+/** Scale a resting Pele diagram is shown at, from live layout: its svg is
+ *  `max-width: 100%`, so one wider than the block is drawn smaller than its
+ *  natural size. Null when the block has no layout (e.g. it is hidden). The
+ *  rect is divided out of any CSS zoom or transform on an ancestor — the
+ *  same correction Pele applies — so the ratio stays in the svg's own pixels. */
+function peleShownScale(block: HTMLElement, svg: SVGSVGElement, natural: { width: number }): number | null {
+	const shown = svg.getBoundingClientRect().width;
+	if (shown <= 0) return null;
+	const k = block.offsetWidth > 0 ? block.getBoundingClientRect().width / block.offsetWidth : 1;
+	return shown / (k * natural.width);
+}
+
+/** Scale the diagram is shown at, relative to its natural size: the stored
+ *  zoom, else 1 — except that a resting Pele diagram may already be shown
+ *  smaller than natural (it fits the column), which is read from live layout. */
 export function getBlockScale(block: HTMLElement): number {
 	const parsed = parseFloat(block.dataset.mzScale ?? '');
-	return Number.isFinite(parsed) && parsed > 0 ? parsed : 1;
+	if (Number.isFinite(parsed) && parsed > 0) return parsed;
+	if (diagramEngine(block) === 'pele') {
+		const svg = block.querySelector('svg');
+		const natural = svg ? svgNaturalSize(svg) : null;
+		if (svg && natural) {
+			const shown = peleShownScale(block, svg, natural);
+			if (shown !== null) return shown;
+		}
+	}
+	return 1;
 }
 
 /** Scale at which the svg exactly fills the block's content width — i.e.
@@ -114,11 +180,58 @@ function fitWidthScale(block: HTMLElement, natural: { width: number }): number |
 /** The zoom-out floor drops below INLINE_MIN_SCALE to the fit-width scale
  *  for diagrams wider than the column, so zooming out can always reach
  *  "whole diagram visible" (Obsidian renders flowcharts at natural size,
- *  useMaxWidth off, so very wide ones need scales well under 0.5). */
-function clampScale(block: HTMLElement, natural: { width: number }, scale: number): number {
+ *  useMaxWidth off, so very wide ones need scales well under 0.5). A Pele
+ *  diagram can rest below even that (see restingScale), so its floor drops
+ *  to half of rest; for Mermaid rest is 1 and the floor is unchanged. */
+function clampScale(block: HTMLElement, natural: { width: number }, scale: number, rest: number): number {
 	const fit = fitWidthScale(block, natural);
 	const min = fit === null ? INLINE_MIN_SCALE : Math.min(INLINE_MIN_SCALE, fit);
-	return Math.max(min, Math.min(INLINE_MAX_SCALE, scale));
+	return Math.max(Math.min(min, rest * INLINE_MIN_SCALE), Math.min(INLINE_MAX_SCALE, scale));
+}
+
+/** The scale Pele shows a diagram at when it rests: never above its natural
+ *  size, and below it when the diagram is wider than the block (Pele may keep
+ *  further room for its own zoom buttons). Read from live layout while the
+ *  diagram rests; while it is zoomed, the value remembered from when the zoom
+ *  began is used, or the block-width estimate for a svg Pele has drawn since. */
+function peleRest(block: HTMLElement, svg: SVGSVGElement, natural: { width: number }): number {
+	const anchor = peleRestAnchors.get(block);
+	if (anchor && anchor.svg === svg) return anchor.scale;
+	if (block.dataset.mzScale === undefined) {
+		const shown = peleShownScale(block, svg, natural);
+		if (shown !== null) return shown;
+	}
+	const fit = fitWidthScale(block, natural);
+	return fit === null ? 1 : Math.min(1, fit);
+}
+
+/** The scale the diagram rests at: 1 for a Mermaid svg, Pele's own for a Pele svg. */
+function restingScale(block: HTMLElement, svg: SVGSVGElement, natural: { width: number }): number {
+	return svg.hasClass('pele') ? peleRest(block, svg, natural) : 1;
+}
+
+/** Whether a Pele zoom step has landed back on the diagram's resting scale
+ *  (within a few percent, so the ×1.2 button steps that started from rest end
+ *  on it exactly despite rounding). A step that merely crosses it — zooming
+ *  out from rest, or a fit-to-width far above it — lands further away. */
+function peleBackToRest(to: number, rest: number): boolean {
+	return Math.abs(to - rest) <= rest * (PELE_REST_TOLERANCE - 1);
+}
+
+/** Drop every trace of a zoom so the renderer sizes the svg again. */
+function clearZoomState(block: HTMLElement): void {
+	const svg = block.querySelector('svg');
+	if (svg) restorePristine(svg);
+	block.style.removeProperty(PELE_SVG_WIDTH_VAR);
+	block.style.removeProperty(PELE_SVG_HEIGHT_VAR);
+	delete block.dataset.mzScale;
+	peleRestAnchors.delete(block);
+	block.removeClass('mermaid-zoom-scaled');
+	block.scrollLeft = 0;
+	// Dropping the scroll-container class above zeroes the scroll offset
+	// without a scroll event, so the cluster pinned against that offset has
+	// to be brought back by hand — it would otherwise hang off the right edge.
+	block.querySelector<HTMLElement>(CLUSTER_SELECTOR)?.style.removeProperty('transform');
 }
 
 /** The single place inline zoom styles are written. Real layout — the
@@ -130,21 +243,42 @@ export function setBlockScale(block: HTMLElement, scale: number, anchorClientX?:
 	const natural = svgNaturalSize(svg);
 	if (!natural) return;
 
-	const newScale = clampScale(block, natural, scale);
+	const pele = svg.hasClass('pele');
+	const rest = restingScale(block, svg, natural);
+	const newScale = clampScale(block, natural, scale, rest);
 	const oldScale = getBlockScale(block);
 
-	if (newScale === 1) {
-		restorePristine(svg);
-		delete block.dataset.mzScale;
-		block.removeClass('mermaid-zoom-scaled');
-		block.scrollLeft = 0;
+	// Coming back to the resting scale is a reset: the svg returns to the
+	// renderer's own sizing, which keeps following later width changes where
+	// a stored pixel size would not.
+	const resting = pele ? peleBackToRest(newScale, rest) : newScale === 1;
+	if (resting) {
+		clearZoomState(block);
 		return;
 	}
+	// Remember what rest was while it could still be measured, for the way back.
+	if (pele) {
+		const anchor = peleRestAnchors.get(block);
+		if (!anchor || anchor.svg !== svg) peleRestAnchors.set(block, { svg, scale: rest });
+	}
 
-	snapshotPristine(svg);
-	svg.style.maxWidth = MAX_WIDTH_NONE;
-	svg.style.width = `${Math.round(natural.width * newScale)}px`;
-	svg.style.height = `${Math.round(natural.height * newScale)}px`;
+	const width = `${Math.round(natural.width * newScale)}px`;
+	const height = `${Math.round(natural.height * newScale)}px`;
+	if (pele) {
+		// A sync pass often finds the stored scale already in force for this
+		// svg; skipping the rewrite also leaves the scroll position alone.
+		const inForce = block.hasClass('mermaid-zoom-scaled')
+			&& block.style.getPropertyValue(PELE_SVG_WIDTH_VAR) === width
+			&& block.style.getPropertyValue(PELE_SVG_HEIGHT_VAR) === height;
+		if (inForce) return;
+		block.style.setProperty(PELE_SVG_WIDTH_VAR, width);
+		block.style.setProperty(PELE_SVG_HEIGHT_VAR, height);
+	} else {
+		snapshotPristine(svg);
+		svg.style.maxWidth = MAX_WIDTH_NONE;
+		svg.style.width = width;
+		svg.style.height = height;
+	}
 	block.addClass('mermaid-zoom-scaled');
 	block.dataset.mzScale = String(newScale);
 
@@ -176,9 +310,9 @@ export function setBlockScale(block: HTMLElement, scale: number, anchorClientX?:
 function gestureScaleTo(block: HTMLElement, target: number, anchorClientX?: number): boolean {
 	const svg = block.querySelector('svg');
 	const natural = svg ? svgNaturalSize(svg) : null;
-	if (!natural) return false;
+	if (!svg || !natural) return false;
 	const current = getBlockScale(block);
-	const next = clampScale(block, natural, target);
+	const next = clampScale(block, natural, target, restingScale(block, svg, natural));
 	if (target < current ? next >= current : next <= current) return false;
 	setBlockScale(block, next, anchorClientX);
 	return true;
@@ -192,7 +326,11 @@ export function zoomBlockBy(block: HTMLElement, factor: number, anchorClientX?: 
 }
 
 export function resetBlockZoom(block: HTMLElement): void {
-	setBlockScale(block, 1);
+	// Scale 1 is a Mermaid svg's resting size. A Pele diagram rests below it
+	// whenever it is wider than the block, so that one is simply handed back
+	// to Pele's own sizing.
+	if (diagramEngine(block) === 'pele') clearZoomState(block);
+	else setBlockScale(block, 1);
 }
 
 /** Fit button: scale so the diagram's full width fits the block — shrinks
@@ -202,9 +340,16 @@ export function resetBlockZoom(block: HTMLElement): void {
 export function fitBlockToWidth(block: HTMLElement): void {
 	const svg = block.querySelector('svg');
 	const natural = svg ? svgNaturalSize(svg) : null;
-	if (!natural) return;
+	if (!svg || !natural) return;
 	const fit = fitWidthScale(block, natural);
-	if (fit !== null) setBlockScale(block, fit);
+	if (fit === null) return;
+	// Pele already fits a diagram wider than the block: resting is the fit, so
+	// return to it rather than freeze a pixel size of the same width.
+	if (svg.hasClass('pele') && fit <= 1) {
+		clearZoomState(block);
+		return;
+	}
+	setBlockScale(block, fit);
 }
 
 export function isUnlocked(block: HTMLElement): boolean {
@@ -255,12 +400,20 @@ function syncLockButton(block: HTMLElement): void {
  *  while unlocked. The svg is re-resolved at event time because live
  *  preview can swap the node mid-session. Returns a teardown. */
 function attachGestures(block: HTMLElement, getSensitivity: () => number): () => void {
+	// Pele's own zoom listens on this same block (Ctrl/⌘ + wheel, pointer
+	// pinch and drag). With our gestures unlocked we do the zooming, so on a
+	// Pele block ours take the capture phase and cut Pele's off — otherwise
+	// one pinch or Ctrl+wheel would zoom twice. A locked block keeps no
+	// listeners at all, so Pele's zoom works there untouched.
+	const pele = diagramEngine(block) === 'pele';
+
 	// Wheel zoom (mouse wheel; trackpad pinch arrives as ctrl+wheel).
 	// preventDefault only when the scale actually changed — at the clamp
 	// bounds the page scrolls through, an intentional escape hatch.
 	const onWheel = (e: WheelEvent) => {
 		if (zoomBlockBy(block, wheelZoomFactor(e, getSensitivity()), e.clientX)) {
 			e.preventDefault();
+			if (pele) e.stopImmediatePropagation();
 		}
 	};
 
@@ -359,22 +512,38 @@ function attachGestures(block: HTMLElement, getSensitivity: () => number): () =>
 		}
 	};
 
-	block.addEventListener('wheel', onWheel, { passive: false });
-	block.addEventListener('pointerdown', onPointerDown);
-	block.addEventListener('pointermove', onPointerMove);
-	block.addEventListener('pointerup', onPointerEnd);
-	block.addEventListener('pointercancel', onPointerEnd);
+	// Pele only: registered after our own pointer listeners, so a press on the
+	// diagram itself ends with ours and Pele never sees the pinch or drag it
+	// would zoom. Presses on either set of buttons are not on the diagram.
+	const onDiagramPointerDown = (e: PointerEvent) => {
+		const svg = block.querySelector('svg');
+		// contains() rather than instanceof: in a popout window the target's
+		// Element constructor is not this window's.
+		if (svg && svg.contains(e.target as Node)) {
+			e.stopImmediatePropagation();
+		}
+	};
+
+	const wheelOptions: AddEventListenerOptions = pele ? { passive: false, capture: true } : { passive: false };
+	const pointerOptions: EventListenerOptions = pele ? { capture: true } : {};
+	block.addEventListener('wheel', onWheel, wheelOptions);
+	block.addEventListener('pointerdown', onPointerDown, pointerOptions);
+	block.addEventListener('pointermove', onPointerMove, pointerOptions);
+	block.addEventListener('pointerup', onPointerEnd, pointerOptions);
+	block.addEventListener('pointercancel', onPointerEnd, pointerOptions);
+	if (pele) block.addEventListener('pointerdown', onDiagramPointerDown, { capture: true });
 	block.addEventListener('touchstart', onTouchStart, { passive: true });
 	block.addEventListener('touchmove', onTouchMove, { passive: false });
 	block.addEventListener('touchend', onTouchEnd);
 	block.addEventListener('touchcancel', onTouchEnd);
 
 	return () => {
-		block.removeEventListener('wheel', onWheel);
-		block.removeEventListener('pointerdown', onPointerDown);
-		block.removeEventListener('pointermove', onPointerMove);
-		block.removeEventListener('pointerup', onPointerEnd);
-		block.removeEventListener('pointercancel', onPointerEnd);
+		block.removeEventListener('wheel', onWheel, wheelOptions);
+		block.removeEventListener('pointerdown', onPointerDown, pointerOptions);
+		block.removeEventListener('pointermove', onPointerMove, pointerOptions);
+		block.removeEventListener('pointerup', onPointerEnd, pointerOptions);
+		block.removeEventListener('pointercancel', onPointerEnd, pointerOptions);
+		if (pele) block.removeEventListener('pointerdown', onDiagramPointerDown, { capture: true });
 		block.removeEventListener('touchstart', onTouchStart);
 		block.removeEventListener('touchmove', onTouchMove);
 		block.removeEventListener('touchend', onTouchEnd);
@@ -475,14 +644,21 @@ function ensureControlCluster(block: HTMLElement, opts: InlineZoomOpts): HTMLEle
 export function syncInlineZoom(block: HTMLElement, opts: InlineZoomOpts): void {
 	ensureControlCluster(block, opts);
 	block.toggleClass('mermaid-zoom-inline-controls-off', !opts.showZoomButtons);
+	block.toggleClass(PELE_ENGINE_CLASS, diagramEngine(block) === 'pele');
 
 	// Heal a re-rendered svg: the stored scale outlives the replaced node,
 	// which arrives with mermaid's pristine inline styles.
-	const scale = getBlockScale(block);
-	if (scale !== 1) {
+	if (block.dataset.mzScale !== undefined) {
 		const svg = block.querySelector('svg');
-		if (svg && !svg.style.width) {
-			setBlockScale(block, scale);
+		if (!svg) {
+			// The renderer drew nothing (e.g. a syntax error); keep the state.
+		} else if (svg.hasClass('pele')) {
+			// Pele re-lays a diagram out for a new column width, so the
+			// replacement svg may have another natural size: size it for the
+			// stored scale again (a no-op when that size is already in force).
+			setBlockScale(block, getBlockScale(block));
+		} else if (!svg.style.width) {
+			setBlockScale(block, getBlockScale(block));
 		}
 	}
 
@@ -504,5 +680,8 @@ export function teardownInlineZoom(block: HTMLElement): void {
 	const svg = block.querySelector('svg');
 	if (svg) restorePristine(svg);
 	delete block.dataset.mzScale;
-	block.removeClass(...INLINE_ZOOM_CLASSES);
+	peleRestAnchors.delete(block);
+	block.removeClass(...INLINE_ZOOM_CLASSES, PELE_ENGINE_CLASS);
+	block.style.removeProperty(PELE_SVG_WIDTH_VAR);
+	block.style.removeProperty(PELE_SVG_HEIGHT_VAR);
 }
